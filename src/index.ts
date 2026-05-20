@@ -1,0 +1,328 @@
+import "dotenv/config";
+import { writeFileSync } from "node:fs";
+import Anthropic from "@anthropic-ai/sdk";
+
+const anthropic = new Anthropic();
+
+type Job = {
+  slug: string;
+  title: string;
+  company_name: string;
+  location: string;
+  remote: boolean;
+  url: string;
+  description: string; // HTML string
+  job_types: string[]; // e.g. ["berufserfahren"] or ["werkstudent"]
+  created_at: number; // Unix timestamp in seconds
+};
+
+const REJECT_JOB_TYPES = [
+  "werkstudent",
+  "studentenjob",
+  "praktikum",
+  "ausbildung",
+  "berufserfahren",
+  "freelance",
+  "freiberuflich",
+];
+
+const REJECT_TITLE_KEYWORDS = [
+  "senior",
+  "sr.",
+  "lead ",
+  "principal",
+  "staff",
+  "architect",
+  "head of",
+  "director",
+  "vp ",
+  "manager",
+  "leiter", // German for "head/leader"
+  "leitung", // German for "leadership"
+  "geschäftsführer", // managing director
+  "stellvertretender", // deputy (deputy-X is usually senior)
+
+  // --- Wrong employment type ---
+  "werkstudent",
+  "werksstudent", // alt spelling seen in arbeitnow data
+  "praktikant",
+  "praktikum",
+  "intern ", // trailing space avoids matching "International"
+  "internship",
+  "ausbildung",
+  "auszubildende",
+  "trainee",
+  "minijob",
+  "teilzeit",
+  "aushilfe",
+  "freelance",
+  "freiberuflich",
+  "selbstständig",
+
+  // --- Non-tech roles (most common offenders from real arbeitnow data) ---
+  "verkauf", // sales
+  "vertrieb", // sales/distribution
+  "marketing",
+  "recruiting",
+  "recruitment",
+  "consultant", // most arbeitnow "consultant" roles are non-eng
+  "consulting",
+  "berater", // German for "consultant"
+  "finance",
+  "financial",
+  "payroll",
+  "buchhaltung", // accounting
+  "operations",
+  "hr ", // HR with trailing space to avoid matching "hrm"
+  "personal", // German for "HR/personnel"
+  "designer", // we want devs, not designers
+  "grafik", // graphics
+  "kommunikation", // communication
+  "content",
+  "editor",
+  "redakteur", // editor
+  "servicetechniker",
+  "elektroingenieur",
+  "elektroniker",
+  "embedded", // unless you want embedded — say if you do
+  "datenerfasser", // data entry
+  "support specialist",
+  "1st level",
+  "2nd level",
+  "gastgeber", // host
+  "alltagsbegleitung", // caregiver
+  "working student", // English werkstudent
+  "elektronik", // hardware electronics
+  "business analyst", // non-eng analyst
+  "business intelligence",
+  "solution expert", // usually sales-adjacent in DE
+];
+
+// ============================================================
+// Filter function
+// ============================================================
+
+function isWrongSeniority(job: Job): boolean {
+  // Normalize the title to lowercase so "Senior" / "SENIOR" / "senior" all match.
+  const titleLower = job.title.toLowerCase();
+
+  // Does any reject keyword appear anywhere in the title?
+  // .some() returns true if at least one element passes the test.
+  // .includes() returns true if the substring is found.
+  const titleMatches = REJECT_TITLE_KEYWORDS.some((keyword) =>
+    titleLower.includes(keyword),
+  );
+
+  // Does job_types contain any reject value?
+  // We lowercase each job_type before comparing for the same reason.
+  const typeMatches = job.job_types.some((type) =>
+    REJECT_JOB_TYPES.includes(type.toLowerCase()),
+  );
+
+  // Reject if EITHER check matches.
+  return titleMatches || typeMatches;
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, " ") // remove every <tag>
+    .replace(/&nbsp;/g, " ") // common HTML entity for space
+    .replace(/&amp;/g, "&") // common entity for &
+    .replace(/&#x26;/g, "&") // arbeitnow's variant of &
+    .replace(/\s+/g, " ") // collapse all whitespace runs to single space
+    .trim(); // remove leading/trailing whitespace
+}
+
+const PROFILE = `
+I am a junior frontend developer based in Bonn, Germany.
+
+Stack: Vue 3, TypeScript, Vite, Tailwind CSS, modern frontend tooling.
+Some exposure to: full-stack JavaScript (MERN), Playwright, Git.
+
+Looking for: full-time junior frontend or full-stack developer roles.
+Experience level: ~1 year (internship at unyt.org), entry-level.
+
+Hard constraints:
+- Must be eligible for someone with full work rights in Germany.
+- No senior or 3+ years experience requirements.
+- No part-time, Werkstudent, internship, or Ausbildung roles.
+- Prefer remote (~70%), open to onsite (~30%) in Germany.
+
+Languages: German (C1), English (fluent).
+`.trim();
+
+type Ranking = {
+  slug: string; // matches Job.slug — used to merge back
+  score: number; // 0-100 fit score
+  why_this_fits: string; // one sentence
+  language: string; // language requirement detected
+  stack_match: string; // which stack items appear
+  company_type: string; // product / service / consultancy / agency / unknown
+};
+
+// A Job merged with its Ranking — what we'll eventually display
+type RankedJob = Job & Ranking;
+
+async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
+  // Build a compact summary of each job for the prompt.
+  // We use slug + title + company + location + stripped description.
+  // We truncate description to ~1500 chars to keep prompt size manageable.
+  const jobSummaries = jobs.map((job) => ({
+    slug: job.slug,
+    title: job.title,
+    company_name: job.company_name,
+    location: job.location,
+    remote: job.remote,
+    description: stripHtml(job.description).slice(0, 1500),
+  }));
+
+  // The prompt we send to Claude.
+  // Note: we explicitly demand JSON-only output with NO markdown fences.
+  const prompt = `
+  You are helping rank job listings for a candidate.
+  
+  CANDIDATE PROFILE:
+  ${PROFILE}
+  
+  JOB LISTINGS (JSON):
+  ${JSON.stringify(jobSummaries, null, 2)}
+  
+  Rank EACH job above. For every job, return an object with:
+  - "slug": copy the slug exactly from the input
+  - "score": integer 0-100 (overall fit for the candidate)
+  - "why_this_fits": ONE short sentence explaining the score
+  - "language": "German required" | "English ok" | "Bilingual" | "Unclear"
+  - "stack_match": comma-separated stack items from the description that match the candidate's stack (Vue, TypeScript, Vite, Tailwind, etc.) — or "None" if no overlap
+  - "company_type": "product" | "service" | "consultancy" | "agency" | "unknown"
+  
+  Return ONLY a JSON array. No preamble, no markdown fences, no explanation outside the array.
+  Example shape:
+  [
+    { "slug": "...", "score": 85, "why_this_fits": "...", "language": "English ok", "stack_match": "Vue, TypeScript", "company_type": "product" }
+  ]
+  `.trim();
+
+  // Call Claude.
+  const response = await anthropic.messages.create({
+    model: "claude-sonnet-4-5", // a strong general-purpose model — cheaper than Opus, smarter than Haiku
+    max_tokens: 4000,
+    messages: [{ role: "user", content: prompt }],
+  });
+
+  // The response.content is an array of content blocks.
+  // For a text-only response we expect one block of type "text".
+  const firstBlock = response.content[0];
+  if (!firstBlock || firstBlock.type !== "text") {
+    throw new Error("Unexpected response shape from Claude");
+  }
+
+  // Defensive parsing: strip markdown fences if Claude added any.
+  const cleaned = firstBlock.text
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "");
+
+  // Parse and validate it's an array.
+  const parsed = JSON.parse(cleaned);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Claude did not return a JSON array");
+  }
+
+  return parsed as Ranking[];
+}
+
+// ============================================================
+// Fetch
+// ============================================================
+
+async function fetchJobs(): Promise<Job[]> {
+  const response = await fetch("https://www.arbeitnow.com/api/job-board-api");
+  if (!response.ok) {
+    throw new Error(`HTTP error: ${response.status}`);
+  }
+  const json = await response.json();
+  return (json as { data: Job[] }).data;
+}
+
+// Markdown output
+
+function formatMarkdown(rankedJobs: RankedJob[]): string {
+  const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+  const lines: string[] = [];
+
+  lines.push(`# Job Hunt — ${today}`);
+  lines.push("");
+  lines.push(
+    `${rankedJobs.length} jobs ranked. Sorted by score, highest first.`,
+  );
+  lines.push("");
+
+  for (const job of rankedJobs) {
+    const postedDate = new Date(job.created_at * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const remoteTag = job.remote ? "🏠 remote" : "🏢 onsite";
+
+    lines.push(`## ${job.score}/100 — ${job.title}`);
+    lines.push("");
+    lines.push(`**${job.company_name}** · ${job.location} · ${remoteTag}`);
+    lines.push("");
+    lines.push(`**Why this fits:** ${job.why_this_fits}`);
+    lines.push("");
+    lines.push(`- **Language:** ${job.language}`);
+    lines.push(`- **Stack match:** ${job.stack_match}`);
+    lines.push(`- **Company type:** ${job.company_type}`);
+    lines.push(`- **Posted:** ${postedDate}`);
+    lines.push(`- **Apply:** ${job.url}`);
+    lines.push("");
+    lines.push("---");
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+// Main flow
+
+const jobs = await fetchJobs();
+console.log(`Fetched ${jobs.length} jobs`);
+
+const filtered = jobs.filter((job) => !isWrongSeniority(job));
+console.log(`After cheap filter: ${filtered.length} jobs`);
+
+if (filtered.length === 0) {
+  console.log("Nothing survived the filter. Try again later.");
+  process.exit(0);
+}
+
+console.log("Asking Claude to rank...");
+const rankings = await rankJobs(filtered);
+console.log(`Got ${rankings.length} rankings back`);
+
+// Merge rankings into jobs by slug.
+const ranked: RankedJob[] = [];
+for (const ranking of rankings) {
+  const job = filtered.find((j) => j.slug === ranking.slug);
+  if (!job) {
+    console.warn(
+      `Warning: Claude returned ranking for unknown slug "${ranking.slug}", skipping`,
+    );
+    continue;
+  }
+  ranked.push({ ...job, ...ranking });
+}
+
+// Sort highest score first.
+ranked.sort((a, b) => b.score - a.score);
+
+// Write the markdown report.
+const today = new Date().toISOString().slice(0, 10);
+const outputPath = `jobs-${today}.md`;
+writeFileSync(outputPath, formatMarkdown(ranked), "utf-8");
+
+console.log(`\n✅ Wrote ${outputPath}`);
+console.log(`\nTop 3:`);
+ranked.slice(0, 3).forEach((job, i) => {
+  console.log(`  ${i + 1}. [${job.score}] ${job.title} — ${job.company_name}`);
+});
