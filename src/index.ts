@@ -275,6 +275,57 @@ async function fetchArbeitnow(): Promise<Job[]> {
     created_at: raw.created_at,
   }));
 }
+
+// ============================================================
+// RemoteOK adapter
+// ============================================================
+// RemoteOK's API quirk: the response array's first element is metadata
+// (legal disclaimer, link to RemoteOK), and elements [1..] are actual jobs.
+// We skip index 0 with .slice(1).
+
+type RemoteOKJob = {
+    id: string | number;            // sometimes string, sometimes number — we normalize
+    position: string;               // job title (called "position", not "title")
+    company: string;                // called "company", not "company_name"
+    location?: string;              // may be missing
+    url: string;
+    apply_url?: string;             // alternative apply link
+    description: string;
+    tags?: string[];                // RemoteOK's tags are richer than arbeitnow's
+    date: string;                   // ISO 8601 string — needs conversion
+  };
+  
+  async function fetchRemoteOK(): Promise<Job[]> {
+    // RemoteOK requires a User-Agent header or it returns 403.
+    // This is a common API courtesy — identify yourself.
+    const response = await fetch("https://remoteok.com/api", {
+      headers: {
+        "User-Agent": "job-hunt-bot (personal use)",
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`RemoteOK HTTP error: ${response.status}`);
+    }
+    const json = (await response.json()) as unknown[];
+  
+    // Skip the first metadata element.
+    const rawJobs = json.slice(1) as RemoteOKJob[];
+  
+    // Adapter: map RemoteOK's shape to canonical.
+    return rawJobs.map(raw => ({
+      source: "remoteok" as const,
+      id: String(raw.id),                          // normalize number/string → string
+      title: raw.position,                          // field rename
+      company_name: raw.company,                    // field rename
+      location: raw.location ?? "Remote",           // default if missing
+      remote: true,                                  // every RemoteOK job is remote
+      url: raw.apply_url ?? raw.url,                // prefer apply_url, fall back to url
+      description: raw.description,
+      job_types: raw.tags ?? [],                    // map tags into job_types slot
+      created_at: Math.floor(new Date(raw.date).getTime() / 1000),  // ISO → unix seconds
+    }));
+  }
+
 // Markdown output
 
 function formatMarkdown(rankedJobs: RankedJob[]): string {
