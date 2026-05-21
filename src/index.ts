@@ -166,10 +166,44 @@ type Ranking = {
 // A Job merged with its Ranking — what we'll eventually display
 type RankedJob = Job & Ranking;
 
+// ============================================================
+// Ranking with Claude
+// ============================================================
+// We chunk into batches because:
+// 1. Larger prompts = higher chance of truncated/malformed responses
+// 2. Smaller batches let Claude reason more carefully about each job
+// 3. If one batch fails, we still get results from the others
+
+const RANK_BATCH_SIZE = 20;
+
 async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
-  // Build a compact summary of each job for the prompt.
-  // We use slug + title + company + location + stripped description.
-  // We truncate description to ~1500 chars to keep prompt size manageable.
+  const allRankings: Ranking[] = [];
+
+  // Slice jobs into chunks of RANK_BATCH_SIZE.
+  for (let i = 0; i < jobs.length; i += RANK_BATCH_SIZE) {
+    const batch = jobs.slice(i, i + RANK_BATCH_SIZE);
+    const batchNum = Math.floor(i / RANK_BATCH_SIZE) + 1;
+    const totalBatches = Math.ceil(jobs.length / RANK_BATCH_SIZE);
+    console.log(
+      `  Ranking batch ${batchNum}/${totalBatches} (${batch.length} jobs)...`,
+    );
+
+    try {
+      const rankings = await rankBatch(batch);
+      allRankings.push(...rankings);
+    } catch (err) {
+      console.warn(
+        `  Batch ${batchNum} failed: ${err instanceof Error ? err.message : err}`,
+      );
+      // Continue with other batches — partial results are better than none.
+    }
+  }
+
+  return allRankings;
+}
+
+// Rank a single batch — extracted so the chunking logic stays clean.
+async function rankBatch(jobs: Job[]): Promise<Ranking[]> {
   const jobSummaries = jobs.map((job) => ({
     id: job.id,
     title: job.title,
@@ -179,54 +213,47 @@ async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
     description: stripHtml(job.description).slice(0, 1500),
   }));
 
-  // The prompt we send to Claude.
-  // Note: we explicitly demand JSON-only output with NO markdown fences.
   const prompt = `
-  You are helping rank job listings for a candidate.
-  
-  CANDIDATE PROFILE:
-  ${PROFILE}
-  
-  JOB LISTINGS (JSON):
-  ${JSON.stringify(jobSummaries, null, 2)}
-  
-  Rank EACH job above. For every job, return an object with:
-  - "id": copy the id exactly from the input
-  - "score": integer 0-100 (overall fit for the candidate)
-  - "why_this_fits": ONE short sentence explaining the score
-  - "language": "German required" | "English ok" | "Bilingual" | "Unclear"
-  - "stack_match": comma-separated stack items from the description that match the candidate's stack (Vue, TypeScript, Vite, Tailwind, etc.) — or "None" if no overlap
-  - "company_type": "product" | "service" | "consultancy" | "agency" | "unknown"
-  
-  Return ONLY a JSON array. No preamble, no markdown fences, no explanation outside the array.
-  Example shape:
-  [
-    { "id": "...", "score": 85, "why_this_fits": "...", "language": "English ok", "stack_match": "Vue, TypeScript", "company_type": "product" }
-  ]
-  `.trim();
+You are helping rank job listings for a candidate.
 
-  // Call Claude.
+CANDIDATE PROFILE:
+${PROFILE}
+
+JOB LISTINGS (JSON):
+${JSON.stringify(jobSummaries, null, 2)}
+
+Rank EACH job above. For every job, return an object with:
+- "id": copy the id exactly from the input
+- "score": integer 0-100 (overall fit for the candidate)
+- "why_this_fits": ONE short sentence explaining the score
+- "language": "German required" | "English ok" | "Bilingual" | "Unclear"
+- "stack_match": comma-separated stack items from the description that match the candidate's stack (Vue, TypeScript, Vite, Tailwind, etc.) — or "None" if no overlap
+- "company_type": "product" | "service" | "consultancy" | "agency" | "unknown"
+
+Return ONLY a JSON array. No preamble, no markdown fences, no explanation outside the array.
+Example shape:
+[
+  { "id": "...", "score": 85, "why_this_fits": "...", "language": "English ok", "stack_match": "Vue, TypeScript", "company_type": "product" }
+]
+`.trim();
+
   const response = await anthropic.messages.create({
-    model: "claude-sonnet-4-5", // a strong general-purpose model — cheaper than Opus, smarter than Haiku
-    max_tokens: 4000,
+    model: "claude-sonnet-4-5",
+    max_tokens: 8000, // bumped from 4000 — plenty of headroom for 20 jobs
     messages: [{ role: "user", content: prompt }],
   });
 
-  // The response.content is an array of content blocks.
-  // For a text-only response we expect one block of type "text".
   const firstBlock = response.content[0];
   if (!firstBlock || firstBlock.type !== "text") {
     throw new Error("Unexpected response shape from Claude");
   }
 
-  // Defensive parsing: strip markdown fences if Claude added any.
   const cleaned = firstBlock.text
     .trim()
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/\s*```$/i, "");
 
-  // Parse and validate it's an array.
   const parsed = JSON.parse(cleaned);
   if (!Array.isArray(parsed)) {
     throw new Error("Claude did not return a JSON array");
@@ -284,47 +311,47 @@ async function fetchArbeitnow(): Promise<Job[]> {
 // We skip index 0 with .slice(1).
 
 type RemoteOKJob = {
-    id: string | number;            // sometimes string, sometimes number — we normalize
-    position: string;               // job title (called "position", not "title")
-    company: string;                // called "company", not "company_name"
-    location?: string;              // may be missing
-    url: string;
-    apply_url?: string;             // alternative apply link
-    description: string;
-    tags?: string[];                // RemoteOK's tags are richer than arbeitnow's
-    date: string;                   // ISO 8601 string — needs conversion
-  };
-  
-  async function fetchRemoteOK(): Promise<Job[]> {
-    // RemoteOK requires a User-Agent header or it returns 403.
-    // This is a common API courtesy — identify yourself.
-    const response = await fetch("https://remoteok.com/api", {
-      headers: {
-        "User-Agent": "job-hunt-bot (personal use)",
-      },
-    });
-    if (!response.ok) {
-      throw new Error(`RemoteOK HTTP error: ${response.status}`);
-    }
-    const json = (await response.json()) as unknown[];
-  
-    // Skip the first metadata element.
-    const rawJobs = json.slice(1) as RemoteOKJob[];
-  
-    // Adapter: map RemoteOK's shape to canonical.
-    return rawJobs.map(raw => ({
-      source: "remoteok" as const,
-      id: String(raw.id),                          // normalize number/string → string
-      title: raw.position,                          // field rename
-      company_name: raw.company,                    // field rename
-      location: raw.location ?? "Remote",           // default if missing
-      remote: true,                                  // every RemoteOK job is remote
-      url: raw.apply_url ?? raw.url,                // prefer apply_url, fall back to url
-      description: raw.description,
-      job_types: raw.tags ?? [],                    // map tags into job_types slot
-      created_at: Math.floor(new Date(raw.date).getTime() / 1000),  // ISO → unix seconds
-    }));
+  id: string | number; // sometimes string, sometimes number — we normalize
+  position: string; // job title (called "position", not "title")
+  company: string; // called "company", not "company_name"
+  location?: string; // may be missing
+  url: string;
+  apply_url?: string; // alternative apply link
+  description: string;
+  tags?: string[]; // RemoteOK's tags are richer than arbeitnow's
+  date: string; // ISO 8601 string — needs conversion
+};
+
+async function fetchRemoteOK(): Promise<Job[]> {
+  // RemoteOK requires a User-Agent header or it returns 403.
+  // This is a common API courtesy — identify yourself.
+  const response = await fetch("https://remoteok.com/api", {
+    headers: {
+      "User-Agent": "job-hunt-bot (personal use)",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`RemoteOK HTTP error: ${response.status}`);
   }
+  const json = (await response.json()) as unknown[];
+
+  // Skip the first metadata element.
+  const rawJobs = json.slice(1) as RemoteOKJob[];
+
+  // Adapter: map RemoteOK's shape to canonical.
+  return rawJobs.map((raw) => ({
+    source: "remoteok" as const,
+    id: String(raw.id), // normalize number/string → string
+    title: raw.position, // field rename
+    company_name: raw.company, // field rename
+    location: raw.location ?? "Remote", // default if missing
+    remote: true, // every RemoteOK job is remote
+    url: raw.apply_url ?? raw.url, // prefer apply_url, fall back to url
+    description: raw.description,
+    job_types: raw.tags ?? [], // map tags into job_types slot
+    created_at: Math.floor(new Date(raw.date).getTime() / 1000), // ISO → unix seconds
+  }));
+}
 
 // Markdown output
 
@@ -364,12 +391,68 @@ function formatMarkdown(rankedJobs: RankedJob[]): string {
   return lines.join("\n");
 }
 
+// ============================================================
+// Multi-source fetch
+// ============================================================
+// Runs all source adapters in parallel using Promise.allSettled,
+// so one source failing doesn't kill the whole run.
+
+async function fetchAllSources(): Promise<Job[]> {
+  const sources: Array<{ name: JobSource; fetcher: () => Promise<Job[]> }> = [
+    { name: "arbeitnow", fetcher: fetchArbeitnow },
+    { name: "remoteok", fetcher: fetchRemoteOK },
+  ];
+
+  // Promise.allSettled never rejects — each result is either fulfilled or rejected.
+  const results = await Promise.allSettled(sources.map((s) => s.fetcher()));
+
+  const allJobs: Job[] = [];
+  results.forEach((result, i) => {
+    const sourceName = sources[i]!.name;
+    if (result.status === "fulfilled") {
+      console.log(`  ${sourceName}: ${result.value.length} jobs`);
+      allJobs.push(...result.value);
+    } else {
+      console.warn(`  ${sourceName}: FAILED — ${result.reason}`);
+    }
+  });
+
+  return allJobs;
+}
+
+// ============================================================
+// Deduplication
+// ============================================================
+// Some jobs appear on multiple sources. We dedupe by (company + title),
+// normalized to lowercase + trimmed so minor formatting differences match.
+// When duplicates exist, we keep the first occurrence.
+
+function dedupe(jobs: Job[]): Job[] {
+  const seen = new Set<string>();
+  const result: Job[] = [];
+
+  for (const job of jobs) {
+    const key = `${job.company_name.toLowerCase().trim()}|${job.title.toLowerCase().trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(job);
+  }
+
+  return result;
+}
+
 // Main flow
 
-const jobs = await fetchArbeitnow();
-console.log(`Fetched ${jobs.length} jobs`);
+console.log("Fetching sources...");
+const allJobs = await fetchAllSources();
+console.log(`Total fetched: ${allJobs.length} jobs across all sources`);
 
-const filtered = jobs.filter((job) => !isWrongSeniority(job));
+const deduped = dedupe(allJobs);
+console.log(
+  `After dedup: ${deduped.length} jobs (${allJobs.length - deduped.length} duplicates removed)`,
+);
+
+const filtered = deduped.filter((job) => !isWrongSeniority(job));
 console.log(`After cheap filter: ${filtered.length} jobs`);
 
 if (filtered.length === 0) {
