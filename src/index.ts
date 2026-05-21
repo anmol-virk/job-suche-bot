@@ -4,8 +4,11 @@ import Anthropic from "@anthropic-ai/sdk";
 
 const anthropic = new Anthropic();
 
+type JobSource = "arbeitnow" | "remoteok";
+
 type Job = {
-  slug: string;
+  source: JobSource;
+  id: string;
   title: string;
   company_name: string;
   location: string;
@@ -152,7 +155,7 @@ Languages: German (C1), English (fluent).
 `.trim();
 
 type Ranking = {
-  slug: string; // matches Job.slug — used to merge back
+  id: string; // matches Job.id — used to merge back
   score: number; // 0-100 fit score
   why_this_fits: string; // one sentence
   language: string; // language requirement detected
@@ -168,7 +171,7 @@ async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
   // We use slug + title + company + location + stripped description.
   // We truncate description to ~1500 chars to keep prompt size manageable.
   const jobSummaries = jobs.map((job) => ({
-    slug: job.slug,
+    id: job.id,
     title: job.title,
     company_name: job.company_name,
     location: job.location,
@@ -188,7 +191,7 @@ async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
   ${JSON.stringify(jobSummaries, null, 2)}
   
   Rank EACH job above. For every job, return an object with:
-  - "slug": copy the slug exactly from the input
+  - "id": copy the id exactly from the input
   - "score": integer 0-100 (overall fit for the candidate)
   - "why_this_fits": ONE short sentence explaining the score
   - "language": "German required" | "English ok" | "Bilingual" | "Unclear"
@@ -198,7 +201,7 @@ async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
   Return ONLY a JSON array. No preamble, no markdown fences, no explanation outside the array.
   Example shape:
   [
-    { "slug": "...", "score": 85, "why_this_fits": "...", "language": "English ok", "stack_match": "Vue, TypeScript", "company_type": "product" }
+    { "id": "...", "score": 85, "why_this_fits": "...", "language": "English ok", "stack_match": "Vue, TypeScript", "company_type": "product" }
   ]
   `.trim();
 
@@ -236,15 +239,42 @@ async function rankJobs(jobs: Job[]): Promise<Ranking[]> {
 // Fetch
 // ============================================================
 
-async function fetchJobs(): Promise<Job[]> {
+// Arbeitnow adapter
+// Arbeitnow's raw shape — only the fields we actually consume.
+
+type ArbeitnowJob = {
+  slug: string;
+  title: string;
+  company_name: string;
+  location: string;
+  remote: boolean;
+  url: string;
+  description: string;
+  job_types: string[];
+  created_at: number;
+};
+
+async function fetchArbeitnow(): Promise<Job[]> {
   const response = await fetch("https://www.arbeitnow.com/api/job-board-api");
   if (!response.ok) {
-    throw new Error(`HTTP error: ${response.status}`);
+    throw new Error(`Arbeitnow HTTP error: ${response.status}`);
   }
-  const json = await response.json();
-  return (json as { data: Job[] }).data;
-}
+  const json = (await response.json()) as { data: ArbeitnowJob[] };
 
+  // Adapter: map arbeitnow's shape to our canonical shape.
+  return json.data.map((raw) => ({
+    source: "arbeitnow" as const,
+    id: raw.slug, // slug becomes our id
+    title: raw.title,
+    company_name: raw.company_name,
+    location: raw.location,
+    remote: raw.remote,
+    url: raw.url,
+    description: raw.description,
+    job_types: raw.job_types,
+    created_at: raw.created_at,
+  }));
+}
 // Markdown output
 
 function formatMarkdown(rankedJobs: RankedJob[]): string {
@@ -285,7 +315,7 @@ function formatMarkdown(rankedJobs: RankedJob[]): string {
 
 // Main flow
 
-const jobs = await fetchJobs();
+const jobs = await fetchArbeitnow();
 console.log(`Fetched ${jobs.length} jobs`);
 
 const filtered = jobs.filter((job) => !isWrongSeniority(job));
@@ -303,10 +333,10 @@ console.log(`Got ${rankings.length} rankings back`);
 // Merge rankings into jobs by slug.
 const ranked: RankedJob[] = [];
 for (const ranking of rankings) {
-  const job = filtered.find((j) => j.slug === ranking.slug);
+  const job = filtered.find((j) => j.id === ranking.id);
   if (!job) {
     console.warn(
-      `Warning: Claude returned ranking for unknown slug "${ranking.slug}", skipping`,
+      `Warning: Claude returned ranking for unknown slug "${ranking.id}", skipping`,
     );
     continue;
   }
