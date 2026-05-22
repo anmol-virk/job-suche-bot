@@ -2,6 +2,75 @@ import "dotenv/config";
 import { writeFileSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
 
+// ============================================================
+// Applied-jobs storage layer
+// ============================================================
+// We persist applied jobs to applied.json in the project root.
+// Format:
+//   { "applied": [{ "source": "...", "id": "...", "applied_at": "YYYY-MM-DD" }] }
+//
+// Why a dedicated storage layer (not just inline file reads)?
+// - Single source of truth for the file path
+// - Centralized error handling (missing file = empty list, not crash)
+// - Easy to swap the backend later (e.g., to a SQLite file) without
+//   touching the pipeline code.
+
+import { readFileSync, existsSync } from "node:fs";
+
+const APPLIED_FILE = "applied.json";
+
+type AppliedEntry = {
+  source: JobSource;
+  id: string;
+  applied_at: string; // ISO date string, YYYY-MM-DD
+};
+
+type AppliedStore = {
+  applied: AppliedEntry[];
+};
+
+function loadApplied(): AppliedStore {
+  // If the file doesn't exist yet (first run ever), return an empty store.
+  // This is friendlier than crashing and means "no applied jobs yet."
+  if (!existsSync(APPLIED_FILE)) {
+    return { applied: [] };
+  }
+
+  try {
+    const raw = readFileSync(APPLIED_FILE, "utf-8");
+    const parsed = JSON.parse(raw) as AppliedStore;
+
+    // Light validation — confirm shape before trusting it.
+    if (!parsed || !Array.isArray(parsed.applied)) {
+      console.warn(
+        `Warning: ${APPLIED_FILE} has unexpected shape, treating as empty`,
+      );
+      return { applied: [] };
+    }
+    return parsed;
+  } catch (err) {
+    console.warn(
+      `Warning: failed to read ${APPLIED_FILE}: ${err instanceof Error ? err.message : err}`,
+    );
+    return { applied: [] };
+  }
+}
+
+function saveApplied(store: AppliedStore): void {
+  // Pretty-print with 2-space indent so the file is human-readable / editable.
+  writeFileSync(APPLIED_FILE, JSON.stringify(store, null, 2), "utf-8");
+}
+
+// Build a Set of "source|id" keys for fast O(1) lookup.
+// We do this once at startup, not per-job, to keep filtering cheap.
+function buildAppliedKeySet(store: AppliedStore): Set<string> {
+  const set = new Set<string>();
+  for (const entry of store.applied) {
+    set.add(`${entry.source}|${entry.id}`);
+  }
+  return set;
+}
+
 const anthropic = new Anthropic();
 
 type JobSource = "arbeitnow" | "remoteok";
@@ -36,6 +105,8 @@ const REJECT_TITLE_KEYWORDS = [
   "principal",
   "staff",
   "architect",
+  "test engineer",
+  "qa engineer",
   "head of",
   "director",
   "vp ",
@@ -441,6 +512,16 @@ function dedupe(jobs: Job[]): Job[] {
   return result;
 }
 
+// ============================================================
+// Applied filter
+// ============================================================
+// Removes jobs the user has already applied to.
+// Cheap O(n) pass using a pre-built key Set.
+
+function filterApplied(jobs: Job[], appliedKeys: Set<string>): Job[] {
+  return jobs.filter((job) => !appliedKeys.has(`${job.source}|${job.id}`));
+}
+
 // Main flow
 
 console.log("Fetching sources...");
@@ -452,8 +533,17 @@ console.log(
   `After dedup: ${deduped.length} jobs (${allJobs.length - deduped.length} duplicates removed)`,
 );
 
-const filtered = deduped.filter((job) => !isWrongSeniority(job));
-console.log(`After cheap filter: ${filtered.length} jobs`);
+// Load applied jobs and filter them out *before* the seniority filter.
+// Cheap first, expensive later — the predicate pushdown principle.
+const appliedStore = loadApplied();
+const appliedKeys = buildAppliedKeySet(appliedStore);
+const afterApplied = filterApplied(deduped, appliedKeys);
+console.log(
+  `After applied filter: ${afterApplied.length} jobs (${deduped.length - afterApplied.length} already applied)`,
+);
+
+const filtered = afterApplied.filter((job) => !isWrongSeniority(job));
+console.log(`After seniority filter: ${filtered.length} jobs`);
 
 if (filtered.length === 0) {
   console.log("Nothing survived the filter. Try again later.");

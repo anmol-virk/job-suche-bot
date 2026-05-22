@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "dev": "tsx src/index.ts",
+    "applied": "tsx src/applied.ts",
     "format": "prettier --write src/"
   },
   "keywords": [],
