@@ -22,6 +22,7 @@ const APPLIED_FILE = "applied.json";
 type AppliedEntry = {
   source: JobSource;
   id: string;
+  url: string;
   applied_at: string; // ISO date string, YYYY-MM-DD
 };
 
