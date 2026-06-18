@@ -57,7 +57,7 @@ async function lookupUrl(source: JobSource, id: string): Promise<string> {
     const json = (await response.json()) as {
       data: Array<{ slug: string; url: string }>;
     };
-    const match = json.data.find(j => j.slug === id);
+    const match = json.data.find((j) => j.slug === id);
     if (!match) {
       throw new Error(`Job not found on arbeitnow: ${id}`);
     }
@@ -77,7 +77,7 @@ async function lookupUrl(source: JobSource, id: string): Promise<string> {
       url: string;
       apply_url?: string;
     }>;
-    const match = rawJobs.find(j => String(j.id) === id);
+    const match = rawJobs.find((j) => String(j.id) === id);
     if (!match) {
       throw new Error(`Job not found on remoteok: ${id}`);
     }
@@ -92,7 +92,9 @@ async function lookupUrl(source: JobSource, id: string): Promise<string> {
 function loadStore(): AppliedStore {
   if (!existsSync(APPLIED_FILE)) return { applied: [] };
   try {
-    const parsed = JSON.parse(readFileSync(APPLIED_FILE, "utf-8")) as AppliedStore;
+    const parsed = JSON.parse(
+      readFileSync(APPLIED_FILE, "utf-8"),
+    ) as AppliedStore;
     if (!parsed || !Array.isArray(parsed.applied)) return { applied: [] };
     return parsed;
   } catch {
@@ -104,7 +106,7 @@ function loadStore(): AppliedStore {
 const store = loadStore();
 
 // Duplicate check before any network call — cheap, fail-fast.
-if (store.applied.some(e => e.source === source && e.id === id)) {
+if (store.applied.some((e) => e.source === source && e.id === id)) {
   console.log(`Already marked as applied: ${source} / ${id}`);
   process.exit(0);
 }

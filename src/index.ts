@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
 
 // ============================================================
@@ -14,8 +14,6 @@ import Anthropic from "@anthropic-ai/sdk";
 // - Centralized error handling (missing file = empty list, not crash)
 // - Easy to swap the backend later (e.g., to a SQLite file) without
 //   touching the pipeline code.
-
-import { readFileSync, existsSync } from "node:fs";
 
 const APPLIED_FILE = "applied.json";
 
@@ -178,23 +176,16 @@ const REJECT_TITLE_KEYWORDS = [
 // ============================================================
 
 function isWrongSeniority(job: Job): boolean {
-  // Normalize the title to lowercase so "Senior" / "SENIOR" / "senior" all match.
   const titleLower = job.title.toLowerCase();
 
-  // Does any reject keyword appear anywhere in the title?
-  // .some() returns true if at least one element passes the test.
-  // .includes() returns true if the substring is found.
   const titleMatches = REJECT_TITLE_KEYWORDS.some((keyword) =>
     titleLower.includes(keyword),
   );
 
-  // Does job_types contain any reject value?
-  // We lowercase each job_type before comparing for the same reason.
   const typeMatches = job.job_types.some((type) =>
     REJECT_JOB_TYPES.includes(type.toLowerCase()),
   );
 
-  // Reject if EITHER check matches.
   return titleMatches || typeMatches;
 }
 
@@ -555,13 +546,13 @@ console.log("Asking Claude to rank...");
 const rankings = await rankJobs(filtered);
 console.log(`Got ${rankings.length} rankings back`);
 
-// Merge rankings into jobs by slug.
+// Merge rankings into jobs by id.
 const ranked: RankedJob[] = [];
 for (const ranking of rankings) {
   const job = filtered.find((j) => j.id === ranking.id);
   if (!job) {
     console.warn(
-      `Warning: Claude returned ranking for unknown slug "${ranking.id}", skipping`,
+      `Warning: Claude returned ranking for unknown id "${ranking.id}", skipping`,
     );
     continue;
   }
