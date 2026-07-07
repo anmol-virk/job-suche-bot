@@ -55,11 +55,6 @@ function loadApplied(): AppliedStore {
   }
 }
 
-function saveApplied(store: AppliedStore): void {
-  // Pretty-print with 2-space indent so the file is human-readable / editable.
-  writeFileSync(APPLIED_FILE, JSON.stringify(store, null, 2), "utf-8");
-}
-
 // Build a Set of "source|id" keys for fast O(1) lookup.
 // We do this once at startup, not per-job, to keep filtering cheap.
 function buildAppliedKeySet(store: AppliedStore): Set<string> {
