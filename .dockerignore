@@ -1,0 +1,9 @@
+node_modules
+dist
+.env
+.git
+*.md
+!README.md
+output
+jobs-*.md
+applied.json
